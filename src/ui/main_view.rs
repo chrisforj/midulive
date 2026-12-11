@@ -330,7 +330,7 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                ::platform::pool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
@@ -1437,7 +1437,16 @@ impl MainView {
         pages
     }
 
+    /// Fuera de macOS (no hay Helium) abre cada página en el navegador predeterminado.
+    #[cfg(not(target_os = "macos"))]
+    fn open_live_pages(&self, _window: &mut Window, cx: &mut Context<Self>) {
+        for page in self.live_pages(cx) {
+            cx.open_url(&page);
+        }
+    }
+
     /// Abre `live_pages` en una ventana nueva de Helium.
+    #[cfg(target_os = "macos")]
     fn open_live_pages(&self, window: &mut Window, cx: &mut Context<Self>) {
         let pages = self.live_pages(cx);
         if pages.is_empty() {
@@ -2505,7 +2514,11 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        // La vista previa de Windows llega en el siguiente hito.
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        #[cfg(not(target_os = "macos"))]
+                                        let _ = (frame, rect, &window);
                                     }
                                 }
                                 if rects.len() > 1 {

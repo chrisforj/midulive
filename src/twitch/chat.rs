@@ -7,8 +7,45 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+use self::no_unix::WakeStream as UnixStream;
+
+/// Sin `socketpair` (Windows) no hay despertador: el hilo del chat se despierta
+/// cada `POLL`, como hacía cuando el par de sockets no se podía crear.
+#[cfg(not(unix))]
+mod no_unix {
+    use std::io::{self, Read, Write};
+
+    pub struct WakeStream;
+
+    impl WakeStream {
+        pub fn pair() -> io::Result<(Self, Self)> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "sin socketpair en este sistema"))
+        }
+        pub fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for &WakeStream {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for &WakeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -313,6 +350,12 @@ fn session(
 
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
+#[cfg(not(unix))]
+fn socket_ready<S>(_sock: &S, _wake: &UnixStream, _waker: &Waker, _timeout: Duration) -> bool {
+    true
+}
+
+#[cfg(unix)]
 fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
@@ -541,6 +584,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn idle_connection_sleeps_until_data_or_wake() {
         let (mut server, sock) = UnixStream::pair().unwrap();

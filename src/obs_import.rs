@@ -72,6 +72,9 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
+        #[cfg(not(target_os = "macos"))]
+        return None;
+        #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
@@ -85,6 +88,13 @@ impl Machine for System {
     }
 }
 
+/// Fuera de macOS todavía no se enumeran las pantallas.
+#[cfg(not(target_os = "macos"))]
+fn system_displays() -> Vec<ObsDisplay> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 

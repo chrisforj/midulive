@@ -1,7 +1,15 @@
 //! Utilidades comunes sobre CoreFoundation / CoreVideo.
 
+#[cfg(target_os = "macos")]
 pub use platform::cf::{as_cfdict, dict, set_bool};
+#[cfg(target_os = "macos")]
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
+
+/// Imagen de la vista previa. Fuera de macOS todavía no hay ninguna: el tipo
+/// existe para que la interfaz compile y el motor nunca entrega una.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelBuffer;
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
 /// 60 fotogramas duren exactamente un segundo, también tras horas de emisión.
@@ -24,6 +32,7 @@ pub fn now_ns() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
+#[cfg(target_os = "macos")]
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {

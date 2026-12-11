@@ -4,6 +4,7 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,7 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
+            #[cfg(target_os = "macos")]
             objc2::rc::autoreleasepool(|_| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
@@ -99,8 +101,15 @@ impl GpuSampler {
 
 /// «Device Utilization %» de las estadísticas del acelerador (IOAccelerator).
 /// Con varias GPU se queda con la del compositor; si no la encuentra, la más usada.
+#[cfg(target_os = "macos")]
 fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
     platform::iokit::accelerator_utilization(registry_id)
+}
+
+/// Fuera de macOS todavía no se lee el uso de la GPU.
+#[cfg(not(target_os = "macos"))]
+fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
+    None
 }
 
 // ---------- Diagnóstico ----------

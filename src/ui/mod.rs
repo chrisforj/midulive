@@ -14,9 +14,9 @@ mod live_panel;
 mod twitch;
 mod update;
 mod youtube;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod mouse_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod ui_tests;
 
 use crate::config::{Config, Platform};

@@ -254,9 +254,14 @@ pub fn install_blocker(app: Option<&Path>) -> Option<&'static str> {
 /// Carpeta donde se prepara la versión nueva: tiene que estar en el mismo
 /// volumen que la app para poder intercambiarlas de una vez.
 fn staging_dir(app: &Path) -> PathBuf {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let parent = app.parent().unwrap_or(Path::new("/"));
+    #[cfg(unix)]
     let device = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).ok();
+    // Fuera de Unix no hay número de dispositivo: se usa la carpeta de caché tal cual.
+    #[cfg(not(unix))]
+    let device = |path: &Path| std::fs::metadata(path).map(|_| 0u64).ok();
     if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("Midulive/Update")) {
         let _ = std::fs::create_dir_all(&cache);
         if device(&cache).is_some() && device(&cache) == device(parent) {
@@ -335,18 +340,22 @@ const WAIT_FOR_EXIT: Duration = Duration::from_secs(120);
 /// hay en disco y, si ya no coinciden, le quita los permisos (pantalla, cámara,
 /// micro) sin preguntar.
 pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg(FINISH_FLAG)
         .arg(std::process::id().to_string())
         .arg(new_app)
         .arg(app)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Su propio grupo: no le llega lo que se mande al de la app.
-        .process_group(0)
+        .stderr(Stdio::null());
+    // Su propio grupo: no le llega lo que se mande al de la app.
+    #[cfg(unix)]
+    command.process_group(0);
+    command
         .spawn()
         .context(tr("No se pudo programar la instalación", "Could not schedule the installation"))?;
     Ok(())

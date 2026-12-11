@@ -61,7 +61,10 @@ fn log_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
         return Some(PathBuf::from(dir));
     }
-    Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
+    #[cfg(target_os = "macos")]
+    return Some(dirs::home_dir()?.join("Library/Logs/Midulive"));
+    #[cfg(not(target_os = "macos"))]
+    return Some(dirs::data_local_dir()?.join("Midulive").join("Logs"));
 }
 
 /// Ruta del registro, si se pudo abrir.

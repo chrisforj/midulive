@@ -15,6 +15,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(not(target_os = "macos"))]
+mod fallback;
+#[cfg(not(target_os = "macos"))]
+pub use fallback::{aac, cg, fs, input, process};
+
 #[cfg(target_os = "macos")]
 pub mod aac;
 #[cfg(target_os = "macos")]
@@ -51,6 +56,17 @@ pub mod vision;
 pub mod vt;
 #[cfg(target_os = "macos")]
 pub mod web;
+
+/// Ejecuta `f` dentro de un `autoreleasepool` en macOS; en otros sistemas, sin más.
+#[cfg(target_os = "macos")]
+pub fn pool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 
 /// Ejecuta código de Rust llamado desde el sistema (callbacks, delegados,
 /// bloques) dentro de un `autoreleasepool`. Un pánico no puede atravesar marcos

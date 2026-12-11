@@ -18,7 +18,6 @@ gpui-kit = "0.10.0"
 log = "0.4.35"
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
-rustix = { version = "1", features = ["event", "fs"] }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -37,6 +36,12 @@ objc2-core-media = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "fs"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sys-locale = "0.3"
 
 [workspace]
 members = ["crates/platform"]
