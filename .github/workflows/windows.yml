@@ -1,0 +1,63 @@
+name: Windows build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Paso 1: ¿compila? Guarda el log completo y un resumen de errores.
+      - name: cargo check (Windows)
+        id: check
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo check --release --target x86_64-pc-windows-msvc --message-format short 2>&1 | tee check.log
+
+      - name: Resumen de errores
+        if: always()
+        shell: bash
+        run: |
+          errors=$(grep -c "error" check.log || true)
+          {
+            echo "## Resultado de cargo check en Windows"
+            echo "Líneas con error: **$errors**"
+            echo
+            echo '```'
+            grep "error" check.log | head -60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-log
+          path: check.log
+
+      # Paso 2: sólo cuando compile, genera el .exe.
+      - name: cargo build (release)
+        if: steps.check.outcome == 'success'
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outcome == 'success'
+        with:
+          name: midulive-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/midulive.exe
+
+      - name: Fallar el job si no compiló
+        if: steps.check.outcome != 'success'
+        shell: bash
+        run: exit 1
