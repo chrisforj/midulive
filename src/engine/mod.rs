@@ -42,6 +42,9 @@ pub mod compositor;
 #[path = "win/capture.rs"]
 pub mod capture;
 #[cfg(not(target_os = "macos"))]
+#[path = "win/audio_in.rs"]
+pub mod audio_in;
+#[cfg(not(target_os = "macos"))]
 #[path = "win/h264.rs"]
 pub mod h264;
 #[cfg(not(target_os = "macos"))]

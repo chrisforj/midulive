@@ -43,6 +43,7 @@ rustix = { version = "1", features = ["event", "fs"] }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 sys-locale = "0.3"
 openh264 = "0.9"
+cpal = "0.18"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]

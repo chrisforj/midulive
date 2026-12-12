@@ -113,16 +113,26 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     Vec::new()
 }
 
+fn describe(device: &cpal::Device) -> Option<DeviceInfo> {
+    use cpal::traits::DeviceTrait;
+    Some(DeviceInfo { id: device.id().ok()?.to_string(), name: device.description().ok()?.name().to_string() })
+}
+
 pub fn list_microphones() -> Vec<DeviceInfo> {
-    Vec::new()
+    use cpal::traits::HostTrait;
+    cpal::default_host()
+        .input_devices()
+        .map(|devices| devices.filter_map(|d| describe(&d)).collect())
+        .unwrap_or_default()
 }
 
 pub fn default_microphone() -> Option<DeviceInfo> {
-    None
+    use cpal::traits::HostTrait;
+    cpal::default_host().default_input_device().and_then(|d| describe(&d))
 }
 
-pub fn name_from_unique_id(_id: &str) -> Option<String> {
-    None
+pub fn name_from_unique_id(id: &str) -> Option<String> {
+    list_microphones().into_iter().find(|d| d.id == id).map(|d| d.name)
 }
 
 pub fn set_hide_notifications(_on: bool) {}

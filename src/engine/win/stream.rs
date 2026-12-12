@@ -3,6 +3,7 @@
 //!
 //! Por ahora sólo lleva vídeo (el audio llega con la captura de WASAPI).
 
+use super::audio::{AudioSinkFn, Mixer};
 use super::flv::{self, StreamInfo};
 use super::h264::H264Encoder;
 use super::keyframe::{KeyframeNeed, KeyframeRequester};
@@ -38,6 +39,7 @@ pub struct DestSnapshot {
 }
 
 pub struct Stream {
+    mixer: Arc<Mixer>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     broadcaster: Arc<Mutex<Option<Broadcaster>>>,
@@ -47,7 +49,12 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn start(params: StreamParams, mut render: RenderFrame, workers: OutputWorkers) -> Result<Self, String> {
+    pub fn start(
+        params: StreamParams,
+        mut render: RenderFrame,
+        workers: OutputWorkers,
+        mixer: Arc<Mixer>,
+    ) -> Result<Self, String> {
         let mut encoder = H264Encoder::new(params.width, params.height, params.fps, params.video_kbps)?;
         // Un primer frame negro para conocer SPS y PPS: las cabeceras tienen que estar antes de conectar.
         let black = [0u8, 0, 0, 255].repeat((params.width * params.height) as usize);
@@ -82,9 +89,24 @@ impl Stream {
         let broadcaster = Broadcaster::start(workers, &params.destinations, options, headers, request);
         let broadcaster = Arc::new(Mutex::new(Some(broadcaster)));
 
+        // El audio empieza con el destino ya creado, para que su cabecera no se pierda.
+        // El reloj del audio es también el del vídeo: así no se desfasan.
+        let audio_target = broadcaster.clone();
+        let sink: AudioSinkFn = Box::new(move |packet| {
+            if let Some(broadcaster) = audio_target.lock().as_ref() {
+                broadcaster.push(&packet);
+            }
+        });
+        let started = match mixer.start_encoding(params.audio_kbps, sink) {
+            Ok(started) => started,
+            Err(e) => {
+                log::warn!("la emisión sigue sin audio: {e:#}");
+                Instant::now()
+            }
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
-        let started = Instant::now();
         let pump = Pump {
             encoder,
             render: std::mem::replace(&mut render, Box::new(|_, _| Vec::new())),
@@ -101,7 +123,7 @@ impl Stream {
             .name("midulive-video".to_string())
             .spawn(move || pump.run())
             .map_err(|e| format!("no se pudo crear el hilo de vídeo: {e}"))?;
-        Ok(Self { stop, thread: Some(thread), broadcaster, want_keyframe, frames, started })
+        Ok(Self { mixer, stop, thread: Some(thread), broadcaster, want_keyframe, frames, started })
     }
 
     pub fn secs(&self) -> u64 {
@@ -147,6 +169,7 @@ impl Stream {
     }
 
     pub fn stop(mut self) {
+        self.mixer.stop_encoding();
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -308,14 +331,23 @@ mod tests {
             (0..w * h).flat_map(|i| [(i % w) as u8, tick, (i / w) as u8, 255]).collect()
         });
         let workers = OutputWorkers::default();
-        let stream = Stream::start(params, render, workers.clone()).unwrap();
+        let mixer = Mixer::start();
+        let stream = Stream::start(params, render, workers.clone(), mixer.clone()).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(8);
         let (mut metadata, mut seq_header, mut keyframes, mut inter) = (0, 0, 0, 0);
-        while Instant::now() < deadline && inter < 10 {
+        let (mut audio_header, mut audio_frames) = (0, 0);
+        while Instant::now() < deadline && (inter < 10 || audio_frames < 5) {
             let Ok(msg) = received.recv_timeout(Duration::from_millis(500)) else { continue };
             match msg.type_id {
                 18 => metadata += 1,
+                8 => {
+                    assert_eq!(msg.payload[0] >> 4, 10, "códec AAC");
+                    match msg.payload[1] {
+                        0 => audio_header += 1,
+                        _ => audio_frames += 1,
+                    }
+                }
                 9 => {
                     let (frame_type, avc_type) = (msg.payload[0] >> 4, msg.payload[1]);
                     assert_eq!(msg.payload[0] & 0x0F, 7, "códec AVC");
@@ -332,8 +364,11 @@ mod tests {
         assert!(stream.frames_encoded() > 0);
         assert!(stream.destinations().iter().all(|d| d.state == DestState::Live), "el destino está en directo");
         stream.stop();
+        mixer.shutdown();
         workers.wait();
         assert_eq!(metadata, 1, "metadatos una vez");
+        assert_eq!(audio_header, 1, "cabecera de audio una vez");
+        assert!(audio_frames >= 5, "paquetes de audio: {audio_frames}");
         assert_eq!(seq_header, 1, "cabecera de secuencia AVC una vez");
         assert!(keyframes >= 1, "al menos un keyframe");
         assert!(inter >= 10, "frames inter: {inter}");

@@ -6,6 +6,7 @@
 //! pantalla, codificador NVENC y salida RTMP, y después audio y cámara.
 
 use super::audio::Mixer;
+use super::audio_in::{Capture, Source};
 use super::capture::{DisplayCapture, Notify, Slot};
 use super::compositor::Compositor;
 use super::devices;
@@ -132,6 +133,14 @@ struct Inner {
     capture_fps: AtomicU32,
     stream: Mutex<Option<Stream>>,
     workers: OutputWorkers,
+    audio_sessions: Mutex<AudioSessions>,
+}
+
+/// Capturas de audio abiertas: el micrófono (con el dispositivo pedido) y el sonido del sistema.
+#[derive(Default)]
+struct AudioSessions {
+    mic: Option<(Option<String>, Capture)>,
+    system: Option<Capture>,
 }
 
 impl Inner {
@@ -256,6 +265,7 @@ impl Engine {
             capture_fps: AtomicU32::new(config.video.fps.max(1)),
             stream: Mutex::new(None),
             workers: OutputWorkers::default(),
+            audio_sessions: Mutex::default(),
         });
         let worker = inner.clone();
         platform::process::spawn_detached("preview", move || render_loop(worker));
@@ -343,9 +353,61 @@ impl Engine {
         self.sync_captures_in_background();
     }
 
-    pub fn apply_audio(&self, _audio: &AudioSettings) {}
+    pub fn apply_audio(&self, audio: &AudioSettings) {
+        let mixer = &self.inner.mixer;
+        mixer.mic.set_volume(audio.mic_volume);
+        mixer.mic.set_muted(audio.mic_muted);
+        mixer.mic.set_voice_processing(audio.voice_processing);
+        mixer.system.set_volume(audio.system_volume);
+        mixer.system.set_muted(audio.system_muted);
+        let mut sessions = self.inner.audio_sessions.lock();
+        // Micrófono
+        let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
+        let have_mic = sessions.mic.as_ref().map(|(device, _)| device.clone());
+        if want_mic != have_mic {
+            if let Some((_, old)) = sessions.mic.take() {
+                platform::process::spawn_detached("midulive-close-capture", move || drop(old));
+            }
+            mixer.mic.clear();
+            if let Some(device) = want_mic
+                && let Some(capture) = Capture::start(Source::Microphone(device.clone()), mixer.mic.clone())
+            {
+                sessions.mic = Some((device, capture));
+            }
+        }
+        // Sonido del sistema
+        if audio.system_enabled != sessions.system.is_some() {
+            if let Some(old) = sessions.system.take() {
+                platform::process::spawn_detached("midulive-close-capture", move || drop(old));
+            }
+            mixer.system.clear();
+            if audio.system_enabled {
+                sessions.system = Capture::start(Source::System, mixer.system.clone());
+            }
+        }
+    }
 
-    pub fn check_audio_devices(&self) {}
+    /// Reabre el micrófono o el sonido del sistema si su dispositivo dejó de entregar audio.
+    pub fn check_audio_devices(&self) {
+        let mixer = &self.inner.mixer;
+        let mut sessions = self.inner.audio_sessions.lock();
+        if sessions.mic.as_ref().is_some_and(|(_, capture)| capture.failed()) {
+            let (device, old) = sessions.mic.take().expect("comprobado arriba");
+            log::info!("Reabriendo el micrófono ({})", device.as_deref().unwrap_or("predeterminado del sistema"));
+            platform::process::spawn_detached("midulive-close-capture", move || drop(old));
+            mixer.mic.clear();
+            if let Some(capture) = Capture::start(Source::Microphone(device.clone()), mixer.mic.clone()) {
+                sessions.mic = Some((device, capture));
+            }
+        }
+        if sessions.system.as_ref().is_some_and(Capture::failed) {
+            let old = sessions.system.take();
+            log::info!("Reabriendo la captura del sonido del sistema");
+            platform::process::spawn_detached("midulive-close-capture", move || drop(old));
+            mixer.system.clear();
+            sessions.system = Capture::start(Source::System, mixer.system.clone());
+        }
+    }
 
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
         let slots = self.inner.source_slots.lock();
@@ -463,7 +525,8 @@ impl Engine {
             destinations,
             auto_reconnect: config.output.auto_reconnect,
         };
-        let stream = Stream::start(params, render, self.inner.workers.clone()).map_err(|e| anyhow!(e))?;
+        let stream = Stream::start(params, render, self.inner.workers.clone(), self.inner.mixer.clone())
+            .map_err(|e| anyhow!(e))?;
         *self.inner.stream.lock() = Some(stream);
         Ok(())
     }
@@ -557,6 +620,7 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.stop_stream();
+        *self.inner.audio_sessions.lock() = AudioSessions::default();
         self.inner.stop.store(true, Ordering::Release);
         let stopped: Vec<DisplayCapture> = self.inner.captures.lock().drain().map(|(_, c)| c).collect();
         drop(stopped);
