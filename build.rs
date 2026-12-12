@@ -14,6 +14,21 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
     }
 
+    // Ícono del ejecutable en Windows (escritorio, barra de tareas, ventana).
+    // Si falta el compilador de recursos se avisa, pero no se detiene la compilación.
+    #[cfg(windows)]
+    {
+        let icon = root.join("resources/icon.ico");
+        println!("cargo:rerun-if-changed={}", icon.display());
+        let mut resource = winresource::WindowsResource::new();
+        resource.set_icon(&icon.to_string_lossy());
+        resource.set("ProductName", "Midulive");
+        resource.set("FileDescription", "Midulive");
+        if let Err(e) = resource.compile() {
+            println!("cargo:warning=no se pudo incrustar el ícono: {e}");
+        }
+    }
+
     // Lo que ya viene en el entorno manda sobre `.env.local`. Si el archivo no
     // existe no se vigila (Cargo recompilaría siempre): tras crearlo, `touch build.rs`.
     for key in BUILD_SETTINGS {
