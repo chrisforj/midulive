@@ -6,7 +6,9 @@
 //! pantalla, codificador NVENC y salida RTMP, y después audio y cámara.
 
 use super::audio::Mixer;
+use super::capture::{DisplayCapture, Notify, Slot};
 use super::compositor::Compositor;
+use super::devices;
 use super::enhanced::EnhancedState;
 use super::gpu::{EncoderStatus, GpuStats};
 use super::output::DestState;
@@ -18,10 +20,10 @@ use crate::config::{
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
@@ -117,14 +119,64 @@ struct Inner {
     /// Imágenes sustituidas que la UI debe sacar del atlas de GPUI.
     retired: Mutex<Vec<Arc<gpui_kit::RenderImage>>>,
     compositor: Mutex<Compositor>,
-    /// Sube con cada cambio que obliga a volver a dibujar.
-    generation: AtomicU64,
+    /// Sube con cada cambio que obliga a volver a dibujar (también al llegar un frame capturado).
+    generation: Arc<AtomicU64>,
     stop: AtomicBool,
+    /// Capturas de pantalla en marcha, una por (pantalla, cursor).
+    captures: Mutex<HashMap<(u32, bool), DisplayCapture>>,
+    /// Dónde llegan los frames de cada fuente de pantalla de la escena.
+    source_slots: Mutex<HashMap<u64, Slot>>,
+    /// Una sola sincronización de capturas a la vez.
+    sync_lock: Mutex<()>,
+    capture_fps: AtomicU32,
 }
 
 impl Inner {
     fn touch(&self) {
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Pone en marcha las capturas que necesita la escena actual y detiene las demás.
+    fn sync_captures(&self) {
+        let _one_at_a_time = self.sync_lock.lock();
+        let scene = self.scene.lock().clone();
+        let fps = self.capture_fps.load(Ordering::Relaxed);
+        let wanted: Vec<(u64, (u32, bool))> = scene
+            .sources
+            .iter()
+            .filter_map(|source| match &source.kind {
+                SourceKind::Display { display_id, show_cursor, uuid } => {
+                    Some((source.id, (devices::resolve_display(*display_id, uuid.as_deref()), *show_cursor)))
+                }
+                _ => None,
+            })
+            .collect();
+        let keep: HashSet<(u32, bool)> = wanted.iter().map(|(_, key)| *key).collect();
+        let mut captures = self.captures.lock();
+        let stale: Vec<(u32, bool)> = captures.keys().filter(|key| !keep.contains(key)).copied().collect();
+        let stopped: Vec<DisplayCapture> = stale.iter().filter_map(|key| captures.remove(key)).collect();
+        for &(_, key) in &wanted {
+            if captures.contains_key(&key) {
+                continue;
+            }
+            let generation = self.generation.clone();
+            let notify: Notify = Arc::new(move || {
+                generation.fetch_add(1, Ordering::Release);
+            });
+            match DisplayCapture::start(key.0, key.1, fps, notify) {
+                Ok(capture) => {
+                    captures.insert(key, capture);
+                }
+                Err(e) => log::warn!("no se pudo capturar la pantalla {}: {e}", key.0),
+            }
+        }
+        let slots: HashMap<u64, Slot> =
+            wanted.iter().filter_map(|(id, key)| Some((*id, captures.get(key)?.slot()))).collect();
+        *self.source_slots.lock() = slots;
+        drop(captures);
+        // Al soltarlas se detienen las capturas que ya no se ven.
+        drop(stopped);
+        self.touch();
     }
 
     fn canvas_size(&self, canvas: Canvas) -> (u32, u32) {
@@ -144,7 +196,8 @@ impl Inner {
                 continue;
             }
             let (w, h) = (w.min(MAX_PREVIEW_SIDE), h.min(MAX_PREVIEW_SIDE));
-            let bgra = self.compositor.lock().render(&scene, canvas, self.canvas_size(canvas), (w, h));
+            let slots = self.source_slots.lock().clone();
+            let bgra = self.compositor.lock().render(&scene, canvas, self.canvas_size(canvas), (w, h), &slots);
             let Some(rgba) = image::RgbaImage::from_raw(w, h, bgra) else { continue };
             // GPUI espera los bytes en orden BGRA aunque el contenedor se llame RGBA.
             let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(rgba)]));
@@ -192,11 +245,17 @@ impl Engine {
             frames: Mutex::default(),
             retired: Mutex::default(),
             compositor: Mutex::default(),
-            generation: AtomicU64::new(0),
+            generation: Arc::new(AtomicU64::new(0)),
             stop: AtomicBool::new(false),
+            captures: Mutex::default(),
+            source_slots: Mutex::default(),
+            sync_lock: Mutex::new(()),
+            capture_fps: AtomicU32::new(config.video.fps.max(1)),
         });
         let worker = inner.clone();
         platform::process::spawn_detached("preview", move || render_loop(worker));
+        let capturer = inner.clone();
+        platform::process::spawn_detached("capture-sync", move || capturer.sync_captures());
         (Self { inner }, preview_rx)
     }
 
@@ -219,6 +278,13 @@ impl Engine {
     pub fn set_scene(&self, scene: &Scene) {
         *self.inner.scene.lock() = Arc::new(scene.clone());
         self.inner.touch();
+        self.sync_captures_in_background();
+    }
+
+    /// Arrancar una captura tarda: se hace fuera del hilo de la interfaz.
+    fn sync_captures_in_background(&self) {
+        let inner = self.inner.clone();
+        platform::process::spawn_detached("capture-sync", move || inner.sync_captures());
     }
 
     pub fn set_scenes(&self, _scenes: &[Scene]) {}
@@ -247,6 +313,7 @@ impl Engine {
 
     pub fn set_video(&self, video: &VideoSettings) {
         *self.inner.video.lock() = (video.width, video.height);
+        self.inner.capture_fps.store(video.fps.max(1), Ordering::Relaxed);
         self.inner.touch();
     }
 
@@ -260,14 +327,32 @@ impl Engine {
         self.inner.touch();
     }
 
-    pub fn restart_capture(&self, _kind: &SourceKind) {}
+    /// Vuelve a abrir las capturas de pantalla (por ejemplo al cambiar de monitor).
+    pub fn restart_capture(&self, _kind: &SourceKind) {
+        let stopped: Vec<DisplayCapture> = {
+            let mut captures = self.inner.captures.lock();
+            captures.drain().map(|(_, capture)| capture).collect()
+        };
+        self.inner.source_slots.lock().clear();
+        drop(stopped);
+        self.sync_captures_in_background();
+    }
 
     pub fn apply_audio(&self, _audio: &AudioSettings) {}
 
     pub fn check_audio_devices(&self) {}
 
-    pub fn frame_health(&self, _scene: &Scene) -> Vec<(u64, FrameHealth)> {
-        Vec::new()
+    pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
+        let slots = self.inner.source_slots.lock();
+        scene
+            .sources
+            .iter()
+            .filter(|source| matches!(source.kind, SourceKind::Display { .. }))
+            .map(|source| {
+                let receiving = slots.get(&source.id).is_some_and(|slot| slot.lock().seq > 0);
+                (source.id, if receiving { FrameHealth::Ok } else { FrameHealth::Missing })
+            })
+            .collect()
     }
 
     pub fn preview_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
@@ -303,6 +388,16 @@ impl Engine {
         match &source.kind {
             SourceKind::Image { path } => {
                 self.inner.compositor.lock().load(path).map(|b| (b.width as f32, b.height as f32))
+            }
+            SourceKind::Display { display_id, uuid, .. } => {
+                if let Some(slot) = self.inner.source_slots.lock().get(&source_id) {
+                    let shot = slot.lock();
+                    if shot.seq > 0 {
+                        return Some((shot.width as f32, shot.height as f32));
+                    }
+                }
+                let id = devices::resolve_display(*display_id, uuid.as_deref());
+                devices::list_shareable().displays.into_iter().find(|d| d.id == id).map(|d| (d.width as f32, d.height as f32))
             }
             _ => None,
         }
@@ -361,6 +456,8 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.inner.stop.store(true, Ordering::Release);
+        let stopped: Vec<DisplayCapture> = self.inner.captures.lock().drain().map(|(_, c)| c).collect();
+        drop(stopped);
         self.inner.mixer.shutdown();
     }
 }

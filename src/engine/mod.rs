@@ -39,6 +39,9 @@ pub mod devices;
 #[path = "win/compositor.rs"]
 pub mod compositor;
 #[cfg(not(target_os = "macos"))]
+#[path = "win/capture.rs"]
+pub mod capture;
+#[cfg(not(target_os = "macos"))]
 pub mod video_encoder {
     pub use super::keyframe::{KeyframeNeed, KeyframeRequester};
 }

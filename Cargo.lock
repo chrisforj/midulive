@@ -3972,6 +3972,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "webpki-roots",
+ "windows-capture",
  "winresource",
 ]
 
