@@ -2509,16 +2509,20 @@ impl Render for PreviewView {
                                     let ph = (f32::from(rect.size.height) * scale) as u32;
                                     engine.set_preview_size(*canvas, pw.min(size.0), ph.min(size.1));
                                 }
+                                // Las imágenes de vista previa ya sustituidas se sacan del atlas de GPUI.
+                                #[cfg(not(target_os = "macos"))]
+                                for old in engine.take_retired_previews() {
+                                    let _ = window.drop_image(old);
+                                }
                                 rects
                             },
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
-                                        // La vista previa de Windows llega en el siguiente hito.
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
                                         #[cfg(not(target_os = "macos"))]
-                                        let _ = (frame, rect, &window);
+                                        let _ = window.paint_image(*rect, *rect, Corners::default(), frame.0.clone(), 0, false);
                                     }
                                 }
                                 if rects.len() > 1 {

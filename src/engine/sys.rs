@@ -5,11 +5,27 @@ pub use platform::cf::{as_cfdict, dict, set_bool};
 #[cfg(target_os = "macos")]
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
-/// Imagen de la vista previa. Fuera de macOS todavía no hay ninguna: el tipo
-/// existe para que la interfaz compile y el motor nunca entrega una.
+/// Imagen de la vista previa (BGRA, lista para que GPUI la pinte).
 #[cfg(not(target_os = "macos"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PixelBuffer;
+#[derive(Clone)]
+pub struct PixelBuffer(pub std::sync::Arc<gpui_kit::RenderImage>);
+
+#[cfg(not(target_os = "macos"))]
+impl PartialEq for PixelBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Eq for PixelBuffer {}
+
+#[cfg(not(target_os = "macos"))]
+impl std::fmt::Debug for PixelBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PixelBuffer")
+    }
+}
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
 /// 60 fotogramas duren exactamente un segundo, también tras horas de emisión.

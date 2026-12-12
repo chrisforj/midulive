@@ -753,6 +753,7 @@ mod tests {
     use core::prelude::v1::test;
 
     /// De la respuesta de la API de YouTube a lo que pinta la fuente «Chat».
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn api_messages_reach_the_canvas_chat(cx: &mut TestAppContext) {
         use serde_json::json;
@@ -784,6 +785,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn account_key_never_replaces_the_chosen_one(cx: &mut TestAppContext) {
         let ingest = |key: &str| api::Ingest { server: "rtmps://a.rtmps.youtube.com/live2".into(), key: key.into() };

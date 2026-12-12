@@ -6,6 +6,7 @@
 //! pantalla, codificador NVENC y salida RTMP, y después audio y cámara.
 
 use super::audio::Mixer;
+use super::compositor::Compositor;
 use super::enhanced::EnhancedState;
 use super::gpu::{EncoderStatus, GpuStats};
 use super::output::DestState;
@@ -17,9 +18,11 @@ use crate::config::{
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct DestStats {
@@ -95,14 +98,74 @@ fn not_yet() -> anyhow::Error {
     )
 }
 
+/// Lado máximo de la imagen de vista previa (la ventana no pide más).
+const MAX_PREVIEW_SIDE: u32 = 2560;
+
 struct Inner {
     scene: Mutex<Arc<Scene>>,
     chat_messages: Mutex<Arc<Vec<ChatMessage>>>,
     mixer: Arc<Mixer>,
     in_transition: AtomicBool,
     preview_seen_ns: AtomicU64,
-    /// Se conserva para que el canal de la vista previa no se cierre nunca.
-    _preview_tx: async_channel::Sender<()>,
+    /// Avisa a la UI de que hay una vista previa nueva.
+    preview_tx: async_channel::Sender<()>,
+    video: Mutex<(u32, u32)>,
+    vertical: Mutex<Option<(u32, u32)>>,
+    preview_canvases: Mutex<Vec<Canvas>>,
+    preview_sizes: Mutex<HashMap<Canvas, (u32, u32)>>,
+    frames: Mutex<HashMap<Canvas, PixelBuffer>>,
+    /// Imágenes sustituidas que la UI debe sacar del atlas de GPUI.
+    retired: Mutex<Vec<Arc<gpui_kit::RenderImage>>>,
+    compositor: Mutex<Compositor>,
+    /// Sube con cada cambio que obliga a volver a dibujar.
+    generation: AtomicU64,
+    stop: AtomicBool,
+}
+
+impl Inner {
+    fn touch(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn canvas_size(&self, canvas: Canvas) -> (u32, u32) {
+        match canvas {
+            Canvas::Main => *self.video.lock(),
+            Canvas::Vertical => self.vertical.lock().unwrap_or((1080, 1920)),
+        }
+    }
+
+    /// Dibuja la escena en cada lienzo de la vista previa y publica el resultado.
+    fn render_previews(&self) {
+        let scene = self.scene.lock().clone();
+        let canvases = self.preview_canvases.lock().clone();
+        for canvas in canvases {
+            let Some(&(w, h)) = self.preview_sizes.lock().get(&canvas) else { continue };
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let (w, h) = (w.min(MAX_PREVIEW_SIDE), h.min(MAX_PREVIEW_SIDE));
+            let bgra = self.compositor.lock().render(&scene, canvas, self.canvas_size(canvas), (w, h));
+            let Some(rgba) = image::RgbaImage::from_raw(w, h, bgra) else { continue };
+            // GPUI espera los bytes en orden BGRA aunque el contenedor se llame RGBA.
+            let image = Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(rgba)]));
+            if let Some(old) = self.frames.lock().insert(canvas, PixelBuffer(image)) {
+                self.retired.lock().push(old.0);
+            }
+        }
+        let _ = self.preview_tx.try_send(());
+    }
+}
+
+fn render_loop(inner: Arc<Inner>) {
+    let mut drawn = u64::MAX;
+    while !inner.stop.load(Ordering::Acquire) {
+        let generation = inner.generation.load(Ordering::Acquire);
+        if generation != drawn {
+            drawn = generation;
+            inner.render_previews();
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
 }
 
 #[derive(Clone)]
@@ -121,8 +184,19 @@ impl Engine {
             mixer: Mixer::start(),
             in_transition: AtomicBool::new(false),
             preview_seen_ns: AtomicU64::new(0),
-            _preview_tx: preview_tx,
+            preview_tx,
+            video: Mutex::new((config.video.width, config.video.height)),
+            vertical: Mutex::new(None),
+            preview_canvases: Mutex::new(vec![Canvas::Main]),
+            preview_sizes: Mutex::default(),
+            frames: Mutex::default(),
+            retired: Mutex::default(),
+            compositor: Mutex::default(),
+            generation: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
         });
+        let worker = inner.clone();
+        platform::process::spawn_detached("preview", move || render_loop(worker));
         (Self { inner }, preview_rx)
     }
 
@@ -144,11 +218,24 @@ impl Engine {
 
     pub fn set_scene(&self, scene: &Scene) {
         *self.inner.scene.lock() = Arc::new(scene.clone());
+        self.inner.touch();
     }
 
     pub fn set_scenes(&self, _scenes: &[Scene]) {}
 
-    pub fn set_source_geometry(&self, _id: u64, _canvas: Canvas, _rect: Rect, _crop: Crop) {}
+    /// Mueve una fuente sin pasar por la escena completa (arrastrar en la vista previa).
+    pub fn set_source_geometry(&self, id: u64, canvas: Canvas, rect: Rect, crop: Crop) {
+        {
+            let mut guard = self.inner.scene.lock();
+            let scene = Arc::make_mut(&mut guard);
+            let Some(source) = scene.sources.iter_mut().find(|s| s.id == id) else { return };
+            let mut layout = source.layout(canvas);
+            (layout.x, layout.y, layout.w, layout.h) = rect;
+            layout.crop = crop;
+            source.set_layout(canvas, layout);
+        }
+        self.inner.touch();
+    }
 
     pub fn set_hide_notifications(&self, _on: bool) {}
 
@@ -158,11 +245,20 @@ impl Engine {
         self.inner.in_transition.load(Ordering::Relaxed)
     }
 
-    pub fn set_video(&self, _video: &VideoSettings) {}
+    pub fn set_video(&self, video: &VideoSettings) {
+        *self.inner.video.lock() = (video.width, video.height);
+        self.inner.touch();
+    }
 
-    pub fn set_vertical(&self, _size: Option<(u32, u32)>) {}
+    pub fn set_vertical(&self, size: Option<(u32, u32)>) {
+        *self.inner.vertical.lock() = size;
+        self.inner.touch();
+    }
 
-    pub fn set_preview_canvases(&self, _canvases: &[Canvas]) {}
+    pub fn set_preview_canvases(&self, canvases: &[Canvas]) {
+        *self.inner.preview_canvases.lock() = canvases.to_vec();
+        self.inner.touch();
+    }
 
     pub fn restart_capture(&self, _kind: &SourceKind) {}
 
@@ -174,11 +270,20 @@ impl Engine {
         Vec::new()
     }
 
-    pub fn preview_frame(&self, _canvas: Canvas) -> Option<PixelBuffer> {
-        None
+    pub fn preview_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
+        self.inner.frames.lock().get(&canvas).cloned()
     }
 
-    pub fn set_preview_size(&self, _canvas: Canvas, _width: u32, _height: u32) {}
+    pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
+        if self.inner.preview_sizes.lock().insert(canvas, (width, height)) != Some((width, height)) {
+            self.inner.touch();
+        }
+    }
+
+    /// Imágenes de vista previa ya sustituidas: la UI las saca del atlas de GPUI.
+    pub fn take_retired_previews(&self) -> Vec<Arc<gpui_kit::RenderImage>> {
+        std::mem::take(&mut *self.inner.retired.lock())
+    }
 
     pub fn preview_seen(&self) {
         self.inner.preview_seen_ns.store(super::sys::now_ns(), Ordering::Relaxed);
@@ -192,8 +297,15 @@ impl Engine {
         None
     }
 
-    pub fn native_size(&self, _source_id: u64) -> Option<(f32, f32)> {
-        None
+    pub fn native_size(&self, source_id: u64) -> Option<(f32, f32)> {
+        let scene = self.inner.scene.lock().clone();
+        let source = scene.sources.iter().find(|s| s.id == source_id)?;
+        match &source.kind {
+            SourceKind::Image { path } => {
+                self.inner.compositor.lock().load(path).map(|b| (b.width as f32, b.height as f32))
+            }
+            _ => None,
+        }
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -248,6 +360,7 @@ impl Engine {
     pub fn wait_for_outputs(&self) {}
 
     pub fn shutdown(&self) {
+        self.inner.stop.store(true, Ordering::Release);
         self.inner.mixer.shutdown();
     }
 }
