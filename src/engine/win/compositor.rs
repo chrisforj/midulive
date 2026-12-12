@@ -190,7 +190,39 @@ fn fill(target: Target, dest: Dest, bgr: [u8; 3], opacity: f32) {
     }
 }
 
-fn blit(target: Target, dest: Dest, bitmap: &Pixels, crop: Crop, opacity: f32) {
+/// Vía rápida: una captura opaca que se dibuja a su tamaño, sin escalar ni mezclar,
+/// se copia por filas. Devuelve `false` si el caso no es ése.
+fn copy_rows(
+    target: &mut Target,
+    dest: Dest,
+    bitmap: &Pixels,
+    (sx0, sy0, sw, sh): (f32, f32, f32, f32),
+    opacity: f32,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+) -> bool {
+    let whole = |v: f32| v.fract() == 0.0;
+    let same_size = (dest.w - sw).abs() < 1e-3 && (dest.h - sh).abs() < 1e-3;
+    if !bitmap.opaque || opacity < 0.999 || !same_size || ![dest.x, dest.y, sx0, sy0].into_iter().all(whole) {
+        return false;
+    }
+    let (ox, oy) = (dest.x as i64, dest.y as i64);
+    let (stride, bw) = (target.width as usize * 4, bitmap.width as i64);
+    for y in y0..y1 {
+        let src_y = sy0 as i64 + (i64::from(y) - oy);
+        let src_x = sx0 as i64 + (i64::from(x0) - ox);
+        let len = (x1 - x0) as usize * 4;
+        let src = ((src_y * bw + src_x) * 4) as usize;
+        // Se comprueba que la fila cabe antes de copiar.
+        let Some(row) = bitmap.bgra.get(src..src + len) else { return true };
+        let dst = y as usize * stride + x0 as usize * 4;
+        let Some(out) = target.buf.get_mut(dst..dst + len) else { return true };
+        out.copy_from_slice(row);
+        out.chunks_exact_mut(4).for_each(|px| px[3] = 255);
+    }
+    true
+}
+
+fn blit(mut target: Target, dest: Dest, bitmap: &Pixels, crop: Crop, opacity: f32) {
     let Some((x0, y0, x1, y1)) = dest.bounds(target.width, target.height) else { return };
     let (bw, bh) = (bitmap.width as f32, bitmap.height as f32);
     // Región visible de la imagen (el recorte está en píxeles de la imagen).
@@ -198,6 +230,9 @@ fn blit(target: Target, dest: Dest, bitmap: &Pixels, crop: Crop, opacity: f32) {
     let (sx0, sy0) = (crop.left, crop.top);
     let (sw, sh) = ((bw - crop.left - crop.right).max(1.0), (bh - crop.top - crop.bottom).max(1.0));
     let (max_x, max_y) = ((sx0 + sw - 1.0).max(sx0), (sy0 + sh - 1.0).max(sy0));
+    if copy_rows(&mut target, dest, bitmap, (sx0, sy0, sw, sh), opacity, (x0, y0, x1, y1)) {
+        return;
+    }
     for y in y0..y1 {
         let v = (y as f32 + 0.5 - dest.y) / dest.h;
         let fy = (sy0 + v * sh - 0.5).clamp(sy0, max_y);
@@ -319,5 +354,28 @@ mod tests {
         let _keep: &Mutex<Shot> = &slot;
         let out = Compositor::default().render(&scene, Canvas::Main, (4, 4), (4, 4), &slots);
         assert_eq!(px(&out, 4, 2, 2), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn unscaled_capture_takes_the_fast_path_and_matches_the_slow_one() {
+        use super::super::capture::Shot;
+
+        let (w, h) = (6u32, 4u32);
+        // Un degradado sin repetir píxeles, con alfa 0 como el de una captura real.
+        let bgra: Vec<u8> = (0..w * h).flat_map(|i| [i as u8 * 9, i as u8 * 5, i as u8 * 3, 0]).collect();
+        let slot: Slot = Slot::default();
+        *slot.lock() = Shot { width: w, height: h, bgra: bgra.clone(), seq: 1 };
+        let mut scene = Scene::new("test");
+        let mut source = Source::new("pantalla", SourceKind::Display { display_id: 1, show_cursor: false, uuid: None }, (w, h));
+        let mut layout = source.layout(Canvas::Main);
+        (layout.x, layout.y, layout.w, layout.h) = (0.0, 0.0, w as f32, h as f32);
+        source.set_layout(Canvas::Main, layout);
+        let slots = HashMap::from([(source.id, slot)]);
+        scene.sources.push(source);
+        let out = Compositor::default().render(&scene, Canvas::Main, (w, h), (w, h), &slots);
+        for i in 0..(w * h) as usize {
+            assert_eq!(&out[i * 4..i * 4 + 3], &bgra[i * 4..i * 4 + 3], "píxel {i}");
+            assert_eq!(out[i * 4 + 3], 255, "alfa opaco en {i}");
+        }
     }
 }

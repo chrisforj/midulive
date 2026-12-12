@@ -17,6 +17,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # OpenH264 (el codificador de vídeo por software) necesita NASM para compilar.
+      - name: Instalar NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       # Paso 1: ¿compila? Guarda el log completo y un resumen de errores.
       - name: cargo check (Windows)
         id: check

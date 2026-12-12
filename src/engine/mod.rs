@@ -42,6 +42,12 @@ pub mod compositor;
 #[path = "win/capture.rs"]
 pub mod capture;
 #[cfg(not(target_os = "macos"))]
+#[path = "win/h264.rs"]
+pub mod h264;
+#[cfg(not(target_os = "macos"))]
+#[path = "win/stream.rs"]
+pub mod stream;
+#[cfg(not(target_os = "macos"))]
 pub mod video_encoder {
     pub use super::keyframe::{KeyframeNeed, KeyframeRequester};
 }

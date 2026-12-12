@@ -11,14 +11,15 @@ use super::compositor::Compositor;
 use super::devices;
 use super::enhanced::EnhancedState;
 use super::gpu::{EncoderStatus, GpuStats};
-use super::output::DestState;
+use super::output::{DestState, OutputWorkers};
+use super::stream::{RenderFrame, Stream, StreamParams};
 use super::sys::PixelBuffer;
 use crate::config::{
     AudioSettings, Canvas, ChatHighlight, ChatMessage, Config, Crop, Destination, Rect, Scene, SourceKind,
     TransitionSettings, TwitchAlert, VideoSettings,
 };
 use crate::i18n::tr;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -129,6 +130,8 @@ struct Inner {
     /// Una sola sincronización de capturas a la vez.
     sync_lock: Mutex<()>,
     capture_fps: AtomicU32,
+    stream: Mutex<Option<Stream>>,
+    workers: OutputWorkers,
 }
 
 impl Inner {
@@ -251,6 +254,8 @@ impl Engine {
             source_slots: Mutex::default(),
             sync_lock: Mutex::new(()),
             capture_fps: AtomicU32::new(config.video.fps.max(1)),
+            stream: Mutex::new(None),
+            workers: OutputWorkers::default(),
         });
         let worker = inner.clone();
         platform::process::spawn_detached("preview", move || render_loop(worker));
@@ -404,28 +409,106 @@ impl Engine {
     }
 
     pub fn is_streaming(&self) -> bool {
-        false
+        self.inner.stream.lock().is_some()
     }
 
     pub fn is_recording(&self) -> bool {
         false
     }
 
-    pub fn start_stream(&self, _config: &Config) -> Result<()> {
-        bail!(not_yet())
+    pub fn start_stream(&self, config: &Config) -> Result<()> {
+        if self.is_streaming() {
+            return Ok(());
+        }
+        // Por ahora sólo el lienzo principal; el vertical llega más adelante.
+        let destinations: Vec<Destination> = config
+            .destinations
+            .iter()
+            .filter(|d| d.enabled && d.is_configured())
+            .map(Destination::for_stream)
+            .filter(|d| config.dest_canvas(d) == Canvas::Main)
+            .collect();
+        if destinations.is_empty() {
+            bail!(tr(
+                "No hay destinos activos con servidor y clave. Configúralos en Ajustes → Emisión.",
+                "No active destinations with a server and stream key. Set them up in Settings → Stream.",
+            ));
+        }
+        for dest in &destinations {
+            super::rtmp::parse_url(&dest.server).map_err(|e| anyhow!("{}: {e}", dest.name))?;
+        }
+        let (width, height) = *self.inner.video.lock();
+        let (width, height) = (width & !1, height & !1);
+        let inner = self.inner.clone();
+        // La emisión tiene su propio compositor: no compite con el de la vista previa.
+        let mut compositor = Compositor::default();
+        let render: RenderFrame = Box::new(move |w, h| {
+            let scene = inner.scene.lock().clone();
+            let slots = inner.source_slots.lock().clone();
+            compositor.render(&scene, Canvas::Main, inner.canvas_size(Canvas::Main), (w, h), &slots)
+        });
+        let names: Vec<&str> = destinations.iter().map(|d| d.name.as_str()).collect();
+        log::info!(
+            "Emisión iniciada: {} · {width}×{height}@{} · H.264 (software) {} kbps",
+            names.join(", "),
+            config.video.fps,
+            config.output.video_bitrate_kbps,
+        );
+        let params = StreamParams {
+            width,
+            height,
+            fps: config.video.fps,
+            video_kbps: config.output.video_bitrate_kbps,
+            audio_kbps: config.output.audio_bitrate_kbps,
+            destinations,
+            auto_reconnect: config.output.auto_reconnect,
+        };
+        let stream = Stream::start(params, render, self.inner.workers.clone()).map_err(|e| anyhow!(e))?;
+        *self.inner.stream.lock() = Some(stream);
+        Ok(())
     }
 
-    pub fn add_destination(&self, _dest: &Destination, _config: &Config) -> Result<()> {
-        bail!(not_yet())
+    pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
+        let guard = self.inner.stream.lock();
+        let Some(stream) = guard.as_ref() else { return Ok(()) };
+        if !dest.is_configured() {
+            bail!(tr("El destino no tiene servidor o clave", "The destination has no server or key"));
+        }
+        let dest = dest.for_stream();
+        if config.dest_canvas(&dest) != Canvas::Main {
+            bail!(tr(
+                "Emitir el lienzo vertical todavía no está disponible en Windows",
+                "Streaming the vertical canvas isn't available on Windows yet"
+            ));
+        }
+        super::rtmp::parse_url(&dest.server).map_err(|e| anyhow!("{}: {e}", dest.name))?;
+        stream.add(&dest);
+        Ok(())
     }
 
-    pub fn remove_destination(&self, _id: u64) {}
+    pub fn remove_destination(&self, id: u64) {
+        if let Some(stream) = self.inner.stream.lock().as_ref() {
+            stream.remove(id);
+        }
+    }
 
     pub fn resync_stream(&self) -> bool {
-        false
+        match self.inner.stream.lock().as_ref() {
+            Some(stream) => {
+                stream.resync();
+                true
+            }
+            None => false,
+        }
     }
 
-    pub fn stop_stream(&self) {}
+    pub fn stop_stream(&self) {
+        let stream = self.inner.stream.lock().take();
+        if let Some(stream) = stream {
+            stream.stop();
+            log::info!("Emisión detenida");
+        }
+    }
 
     pub fn start_record(&self, _config: &Config) -> Result<PathBuf> {
         bail!(not_yet())
@@ -449,12 +532,31 @@ impl Engine {
     }
 
     pub fn stats(&self) -> Stats {
-        Stats::default()
+        let mut stats = Stats::default();
+        if let Some(stream) = self.inner.stream.lock().as_ref() {
+            stats.streaming = true;
+            stats.stream_secs = stream.secs();
+            stats.frames_encoded = stream.frames_encoded();
+            for dest in stream.destinations() {
+                stats.total_kbps += dest.kbps;
+                stats.dests.push(DestStats {
+                    id: dest.id,
+                    state: Some(dest.state),
+                    kbps: dest.kbps,
+                    dropped_frames: dest.dropped_frames,
+                    total_frames: dest.total_frames,
+                });
+            }
+        }
+        stats
     }
 
-    pub fn wait_for_outputs(&self) {}
+    pub fn wait_for_outputs(&self) {
+        self.inner.workers.wait();
+    }
 
     pub fn shutdown(&self) {
+        self.stop_stream();
         self.inner.stop.store(true, Ordering::Release);
         let stopped: Vec<DisplayCapture> = self.inner.captures.lock().drain().map(|(_, c)| c).collect();
         drop(stopped);
